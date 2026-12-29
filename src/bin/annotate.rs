@@ -12,9 +12,10 @@
 //! ```
 //!
 //! Pick an artist, then an album, then songs one at a time; press Esc in
-//! the song list to quit. For a song with a matching video, enter the
-//! offset as milliseconds (`4210`, `-350`) or timecode (`[hh:]mm:ss:ff`,
-//! read at the video's frame rate via `ffprobe`), then confirm.
+//! the song list to quit. For a matching video, accept the offset estimated
+//! from its audio with `ffmpeg`, or enter milliseconds (`4210`, `-350`) or
+//! timecode (`[hh:]mm:ss:ff`, read at the video's frame rate via `ffprobe`).
+//! Confirm the sticker values to save the link.
 //!
 //! # Colors
 //!
@@ -40,10 +41,15 @@
 //! - A song that is already linked can't be relinked here; change its
 //!   stickers with an MPD client instead.
 
+#[path = "annotate/sync.rs"]
+mod sync;
+#[path = "annotate/waveform.rs"]
+mod waveform;
+
 use anyhow::{Context, bail};
 use dialoguer::{
     Confirm, FuzzySelect, Input,
-    console::{Style, measure_text_width},
+    console::{Key, Style, Term, measure_text_width},
 };
 use id3::{Tag, TagLike};
 use pvplay::{mpd::MpdClient, pv_link::PvLink};
@@ -391,15 +397,37 @@ fn match_pv(
 /// rejects a command, a prompt fails (e.g. no terminal), or writing
 /// stickers fails.
 fn main() -> anyhow::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    if let Some(flag) = args.next() {
+        let usage = "Usage: annotate --waveform SONG PV [OFFSET_MS]";
+        anyhow::ensure!(flag == "--waveform", "{usage}");
+        let song = PathBuf::from(args.next().context(usage)?);
+        let video = PathBuf::from(args.next().context(usage)?);
+        let supplied = args
+            .next()
+            .map(|s| s.to_string_lossy().parse::<i64>())
+            .transpose()?;
+        anyhow::ensure!(args.next().is_none(), "{usage}");
+        return inspect_waveforms(&song, &video, supplied, "input");
+    }
+
     let root = Path::new(MUSIC_ROOT);
     let artist = choose_directory(root, "Artist")?;
     let pv_candidates = load_pv_candidates(&artist)?;
 
-    let mut client = MpdClient::connect(MPD_ADDRESS)?;
-    let album = choose_album(&artist, &mut client, &pv_candidates)?;
+    let album = choose_album(
+        &artist,
+        &mut MpdClient::connect(MPD_ADDRESS)?,
+        &pv_candidates,
+    )?;
 
     loop {
-        let song = choose_song(&album, &mut client, &pv_candidates)?;
+        // The user may spend longer than MPD's idle timeout in the viewer.
+        let song = choose_song(
+            &album,
+            &mut MpdClient::connect(MPD_ADDRESS)?,
+            &pv_candidates,
+        )?;
         let Some(song) = song else {
             break;
         };
@@ -689,6 +717,20 @@ fn annotate_song(song: &SongChoice) -> anyhow::Result<()> {
                 link.path.display(),
                 link.start_offset_ms
             );
+            if Confirm::new()
+                .with_prompt("Inspect waveforms?")
+                .default(false)
+                .interact()?
+            {
+                if let Err(error) = inspect_waveforms(
+                    &song.audio_path,
+                    &link.path,
+                    Some(link.start_offset_ms),
+                    "saved",
+                ) {
+                    eprintln!("Could not inspect waveforms: {error:#}");
+                }
+            }
         }
 
         PvMatch::Ready(video_path) => {
@@ -733,11 +775,8 @@ fn annotate_ready_song(song: &SongChoice, video_path: &Path) -> anyhow::Result<(
     println!("Song: {}", song.audio_path.display());
     println!("PV:   {}", video_path.display());
 
-    let start_offset_input: String = Input::new()
-        .with_prompt("Song start: ms or [hh:]mm:ss:ff")
-        .interact_text()?;
-
-    let start_offset_ms = parse_start_offset(&start_offset_input, video_path)?;
+    println!("Comparing song and video audio…");
+    let start_offset_ms = choose_start_offset(&song.audio_path, video_path)?;
 
     println!();
     println!("MPD song: {}", song.uri);
@@ -765,4 +804,69 @@ fn annotate_ready_song(song: &SongChoice, video_path: &Path) -> anyhow::Result<(
     println!("PV association saved.");
 
     Ok(())
+}
+
+fn choose_start_offset(song_path: &Path, video_path: &Path) -> anyhow::Result<i64> {
+    match sync::propose(song_path, video_path) {
+        Ok(Some(ms)) => {
+            let term = Term::stderr();
+            anyhow::ensure!(
+                term.is_term(),
+                "Timing selection needs an interactive terminal"
+            );
+            let preview = match waveform::Waveforms::load(song_path, video_path, ms) {
+                Ok(waves) => {
+                    waves.preview(&term)?;
+                    Some(waves)
+                }
+                Err(error) => {
+                    eprintln!("Waveform preview unavailable: {error:#}");
+                    None
+                }
+            };
+            let inspect = if preview.is_some() {
+                "  [V] full screen"
+            } else {
+                ""
+            };
+            term.write_line(&format!(
+                "Use {ms:+} ms?  [Enter/Y] accept{inspect}  [N] manual"
+            ))?;
+            loop {
+                match term.read_key()? {
+                    Key::Enter | Key::Char('y' | 'Y') => return Ok(ms),
+                    Key::Char('n' | 'N') => break,
+                    Key::Char('v' | 'V') => {
+                        if let Some(waves) = &preview {
+                            waves.inspect(term.clone(), "match", None)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(None) => println!("No clear audio match. Enter an offset manually."),
+        Err(error) => println!("Could not estimate timing: {error:#}"),
+    }
+
+    let input: String = Input::new()
+        .with_prompt("Song start: ms or [hh:]mm:ss:ff")
+        .interact_text()?;
+    parse_start_offset(&input, video_path)
+}
+
+fn inspect_waveforms(
+    song: &Path,
+    video: &Path,
+    offset: Option<i64>,
+    label: &str,
+) -> anyhow::Result<()> {
+    let term = Term::stderr();
+    anyhow::ensure!(term.is_term(), "Waveforms need an interactive terminal");
+    let matched = sync::propose(song, video)?;
+    let ms = offset
+        .or(matched)
+        .context("No clear match. Supply an offset in milliseconds to inspect.")?;
+    let kind = if offset.is_some() { label } else { "match" };
+    waveform::Waveforms::load(song, video, ms)?.inspect(term, kind, matched.filter(|&m| m != ms))
 }

@@ -22,7 +22,7 @@ Play albums in any MPD client, as usual. When a song with a linked music video c
 
 ## How to use it
 
-**Requirements:** macOS (tested) or Linux (builds), Rust 1.85+, MPD, mpv, and ffprobe (only for timecode input).
+**Requirements:** macOS (tested) or Linux (builds), Rust 1.85+, MPD, mpv, and FFmpeg tools (`ffmpeg` for timing proposals and `ffprobe` for manual timecode input).
 
 **1. Install the tools and enable MPD stickers.**
 
@@ -57,7 +57,15 @@ cargo build --release
 cargo run --release --bin annotate
 ```
 
-Pick an artist, an album, then a song. Orange songs have a matching video that isn't linked yet. Enter the sync offset: the point in the video where the song's audio file starts, in milliseconds (`4210`) or timecode (`00:04:06`, read as `mm:ss:ff`). Press Esc to quit.
+Pick an artist, an album, then a song. Orange songs have a matching video that isn't linked yet. Press Enter to accept the proposed offset, or decline to enter the video position where the song starts in milliseconds (`4210`) or timecode (`00:04:06`, read as `mm:ss:ff`). If audio matching is unavailable or inconclusive, the manual prompt opens directly. Confirm the sticker values to save. Press Esc to quit.
+
+Each timing proposal shows a compact 20 ms comparison of the reference and PV waveforms. Press **Enter** to accept, **N** for manual entry, or **V** for full-screen inspection. Selecting an already-linked song also offers the viewer, with **T** to switch between saved and proposed offsets when they differ. Use **+ / -** to zoom from 20 ms down to one 48 kHz sample interval, **← / →** to pan, **↑ / ↓** to jump one second, and **Q** to return. The viewer covers the first minute of shared audio. To inspect two files directly:
+
+```sh
+cargo run --release --bin annotate -- --waveform "song.mp3" "video.mp4"
+```
+
+An optional final argument supplies a signed offset in milliseconds for comparison.
 
 **5. Play.**
 

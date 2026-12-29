@@ -1,0 +1,32 @@
+/tmp/MPD-0.25.2/src/output/MultipleOutputs.cxx:259:			/* only update elapsed_time if the chunk
+/tmp/MPD-0.25.2/src/output/MultipleOutputs.cxx:261:			elapsed_time = chunk->time;
+/tmp/MPD-0.25.2/src/output/MultipleOutputs.cxx:336:	/* invalidate elapsed_time */
+/tmp/MPD-0.25.2/src/output/MultipleOutputs.cxx:338:	elapsed_time = SignedSongTime::Negative();
+/tmp/MPD-0.25.2/src/output/MultipleOutputs.cxx:351:	elapsed_time = SignedSongTime::Negative();
+/tmp/MPD-0.25.2/src/output/MultipleOutputs.cxx:374:	elapsed_time = SignedSongTime::Negative();
+/tmp/MPD-0.25.2/src/output/MultipleOutputs.cxx:380:	/* clear the elapsed_time pointer at the beginning of a new
+/tmp/MPD-0.25.2/src/output/MultipleOutputs.cxx:382:	elapsed_time = SignedSongTime::zero();
+/tmp/MPD-0.25.2/src/output/plugins/wasapi/DeviceNotification.hxx:24: * until REOPEN_AFTER has elapsed since the disconnect,
+/tmp/MPD-0.25.2/src/output/Filtered.cxx:164:	return output->Delay();
+/tmp/MPD-0.25.2/src/output/Filtered.cxx:176:	return output->Play(src);
+/tmp/MPD-0.25.2/src/output/MultipleOutputs.hxx:60:	 * The "elapsed_time" stamp of the most recently finished
+/tmp/MPD-0.25.2/src/output/MultipleOutputs.hxx:63:	SignedSongTime elapsed_time = SignedSongTime::Negative();
+/tmp/MPD-0.25.2/src/output/MultipleOutputs.hxx:220:	SignedSongTime GetElapsedTime() const noexcept override {
+/tmp/MPD-0.25.2/src/output/MultipleOutputs.hxx:221:		return elapsed_time;
+/tmp/MPD-0.25.2/src/output/Thread.cxx:230:		const auto delay = output->Delay();
+/tmp/MPD-0.25.2/src/output/Thread.cxx:295:			nbytes = output->Play(data);
+/tmp/MPD-0.25.2/src/player/Control.cxx:163:		status.elapsed_time = elapsed_time;
+/tmp/MPD-0.25.2/src/player/Control.hxx:70:	 * e.g. elapsed_time.
+/tmp/MPD-0.25.2/src/player/Control.hxx:94:	SongTime elapsed_time;
+/tmp/MPD-0.25.2/src/player/Control.hxx:206:	SongTime elapsed_time;
+/tmp/MPD-0.25.2/src/player/Outputs.hxx:89:	 * Returns the "elapsed_time" stamp of the most recently finished
+/tmp/MPD-0.25.2/src/player/Outputs.hxx:94:	virtual SignedSongTime GetElapsedTime() const noexcept = 0;
+/tmp/MPD-0.25.2/src/player/Thread.cxx:164:	 * MultipleOutputs::GetElapsedTime() didn't return a usable
+/tmp/MPD-0.25.2/src/player/Thread.cxx:165:	 * value; the output thread can estimate the elapsed time more
+/tmp/MPD-0.25.2/src/player/Thread.cxx:168:	SongTime elapsed_time = SongTime::zero();
+/tmp/MPD-0.25.2/src/player/Thread.cxx:292:	 * and #queued, initialize #elapsed_time, and set
+/tmp/MPD-0.25.2/src/player/Thread.cxx:429:	elapsed_time = pc.seek_time;
+/tmp/MPD-0.25.2/src/player/Thread.cxx:663:	elapsed_time = seek_time;
+/tmp/MPD-0.25.2/src/player/Thread.cxx:841:		if (const auto outputs_time = pc.outputs.GetElapsedTime();
+/tmp/MPD-0.25.2/src/player/Thread.cxx:843:			pc.elapsed_time = static_cast<SongTime>(outputs_time);
+/tmp/MPD-0.25.2/src/player/Thread.cxx:845:			pc.elapsed_time = elapsed_time;
