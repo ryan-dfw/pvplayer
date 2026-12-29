@@ -31,11 +31,17 @@
 //! 1. **Joins** the current song's video if it has one, seeking to the
 //!    matching position.
 //! 2. **Looks ahead** to the next song. If it has a video, that video is
-//!    *preloaded* paused (when nothing is playing) or *queued* (when the
-//!    current song's video is still playing; there is only one mpv window).
+//!    *preloaded* paused (when nothing is playing) or *queued* (while the
+//!    current song's video, or one still playing past the end of its song,
+//!    is on screen; there is only one mpv window).
 //! 3. **Starts** the next video `pv_in_ms` before the next song begins, so
 //!    its lead-in plays over the end of the current song and lands in sync.
-//! 4. **Mirrors pauses:** on pause, mpv pauses and seeks to MPD's position.
+//! 4. **Stops** a video at its `pv_out_ms`, if it has one, e.g. before a
+//!    commercial that follows the song. Without one, the video plays to its end,
+//!    even over the next song. Either way mpv then holds the last frame until
+//!    the next video loads. Skipping a song stops its video and leaves the
+//!    window black.
+//! 5. **Mirrors pauses:** on pause, mpv pauses and seeks to MPD's position.
 //!    On resume it simply unpauses.
 //!
 //! The scheduling lives in [`playback`], and the start-time arithmetic in
@@ -73,8 +79,9 @@
 //! |------------|---------------|--------------------------------------------|------------------|
 //! | `pv`       | filename      | Video file in the artist's `[pv]` folder   | `Song Title.mp4` |
 //! | `pv_in_ms` | integer (ms)  | See [Timing model](#timing-model)          | `4210`           |
+//! | `pv_out_ms` | integer (ms) | Optional. Video position where it stops and holds its frame | `258300` |
 //!
-//! A song needs both stickers to count as linked. See [`pv_link::PvLink`].
+//! A song needs `pv` and `pv_in_ms` to count as linked. See [`pv_link::PvLink`].
 //!
 //! # Requirements
 //!
@@ -84,7 +91,7 @@
 //! | [MPD] on `localhost:6600` | Audio source; address is fixed |
 //! | MPD sticker database | Stores `pv` / `pv_in_ms` (`sticker_file` in `mpd.conf`) |
 //! | [mpv] on `PATH` | Plays the video |
-//! | `ffprobe` on `PATH` | Only for timecode input in `annotate` |
+//! | `ffmpeg` and `ffprobe` on `PATH` | Only for `annotate`: offset estimates and timecode input |
 //!
 //! On macOS: `brew install mpd mpv ffmpeg`.
 //!

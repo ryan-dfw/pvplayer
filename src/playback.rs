@@ -62,6 +62,11 @@ const START_TIMING_RESOLUTION: Duration = Duration::from_millis(20);
 /// track's video is ever observed starting late.
 const MAX_RECHECK_INTERVAL: Duration = Duration::from_secs(15);
 
+/// How far before its song's end, in seconds of video, a video counts as
+/// having played the song through when the song changes. Covers sync error,
+/// so only a skip falls short of it.
+const OUTRO_TOLERANCE: f64 = 1.0;
+
 /// Whether mpv is currently showing the active video as playing or paused.
 ///
 /// Tracked so a pause or resume is sent to mpv only once per MPD state change.
@@ -97,6 +102,9 @@ struct ActivePv {
     target_song_id: u32,
     /// The video's `pv_in_ms`, used to re-align mpv when MPD pauses.
     start_offset_ms: i64,
+    /// Where the song ends in the video, in seconds. `None` until the song
+    /// has been seen playing.
+    song_end: Option<f64>,
     /// Whether mpv is playing or paused.
     video_state: VideoState,
 }
@@ -131,6 +139,8 @@ enum PlaybackAction {
         target_song_id: u32,
         /// The video's `pv_in_ms`.
         start_offset_ms: i64,
+        /// The video's `pv_out_ms`, if it has one.
+        video_cutoff_ms: Option<u64>,
         /// `false` if MPD is paused: load and seek, but leave mpv paused.
         should_play: bool,
     },
@@ -149,6 +159,8 @@ enum PlaybackAction {
         target_song_id: u32,
         /// The video's `pv_in_ms`.
         start_offset_ms: i64,
+        /// The video's `pv_out_ms`, if it has one.
+        video_cutoff_ms: Option<u64>,
     },
     /// Pause mpv, then seek it to MPD's position.
     Pause {
@@ -191,6 +203,13 @@ struct PlaybackController {
 
     /// The next song's video, staged and waiting for its start time, if any.
     upcoming: Option<UpcomingPv>,
+
+    /// Where the song ends in the last active video, in seconds, while that
+    /// video may still be on screen. Past this point it is an *outro*, which
+    /// plays on until it ends or the next video starts. Before it, the song
+    /// was skipped and [`run`] stops the video. Infinite if the song was
+    /// skipped before it began.
+    outro_from: Option<f64>,
 }
 
 impl PlaybackController {
@@ -202,12 +221,14 @@ impl PlaybackController {
             previous_display: String::new(),
             active: None,
             upcoming: None,
+            outro_from: None,
         }
     }
 
-    /// Returns the current song's ID if it just changed and nothing has been
-    /// staged or activated for it, meaning [`run`] should look up a video to
-    /// join. Records the ID, so each song is considered once.
+    /// Returns the current song's ID if it just changed and its video isn't
+    /// active, meaning [`run`] should look up a video to join. That includes
+    /// a staged video whose start was missed, e.g. by skipping to its song.
+    /// Records the ID, so each song is considered once.
     fn current_song_to_join(&mut self, status: &Status) -> Option<u32> {
         if status.song_id == self.previous_song_id {
             return None;
@@ -222,12 +243,7 @@ impl PlaybackController {
             .as_ref()
             .is_some_and(|active| active.target_song_id == current_song_id);
 
-        let already_upcoming = self
-            .upcoming
-            .as_ref()
-            .is_some_and(|upcoming| upcoming.target_song_id == current_song_id);
-
-        (!already_active && !already_upcoming).then_some(current_song_id)
+        (!already_active).then_some(current_song_id)
     }
 
     /// Prepares to join the current song's video mid-song, with no pre-roll.
@@ -260,9 +276,11 @@ impl PlaybackController {
         self.active = Some(ActivePv {
             target_song_id,
             start_offset_ms,
+            song_end: None,
             video_state,
         });
 
+        self.outro_from = None;
         self.upcoming = None;
         self.previous_next_id = None;
         self.previous_display.clear();
@@ -271,6 +289,7 @@ impl PlaybackController {
             path: link.path,
             target_song_id,
             start_offset_ms,
+            video_cutoff_ms: link.video_cutoff_ms,
             should_play,
         })
     }
@@ -287,8 +306,17 @@ impl PlaybackController {
                 || Some(active.target_song_id) == status.next_song_id
         });
 
-        if self.active.is_some() && !active_is_relevant {
-            self.active = None;
+        if active_is_relevant {
+            let song_is_playing = status.song_id == self.active.as_ref().map(|a| a.target_song_id);
+
+            if let (true, Some(active), Some(duration)) =
+                (song_is_playing, &mut self.active, status.duration)
+            {
+                let offset = active.start_offset_ms as f64 / 1000.0;
+                active.song_end = Some(duration.as_secs_f64() + offset);
+            }
+        } else if let Some(active) = self.active.take() {
+            self.outro_from = Some(active.song_end.unwrap_or(f64::INFINITY));
         }
 
         if status.next_song_id == self.previous_next_id {
@@ -306,22 +334,37 @@ impl PlaybackController {
         }
     }
 
-    /// Whether mpv is free to preload the next video, i.e. no video is active.
-    /// There is only one mpv window.
-    fn can_preload(&self) -> bool {
-        self.active.is_none()
-    }
-
-    /// Stages `link` as the next song's video.
-    ///
-    /// Does not touch mpv: [`run`] has already preloaded it when `prepared` is
-    /// `true` (see [`UpcomingPv::prepared`]).
-    fn stage(&mut self, target_song_id: u32, link: PvLink, prepared: bool) {
+    /// Stages `link` as the next song's video, queued until
+    /// [`Self::mark_preloaded`].
+    fn stage(&mut self, target_song_id: u32, link: PvLink) {
         self.upcoming = Some(UpcomingPv {
             target_song_id,
             link,
-            prepared,
+            prepared: false,
         });
+    }
+
+    /// The queued video, if no video is active. There is only one mpv window,
+    /// so [`run`] also waits for any outro in it to end before preloading.
+    fn video_to_preload(&self) -> Option<&PvLink> {
+        let upcoming = self.upcoming.as_ref()?;
+        (self.active.is_none() && !upcoming.prepared).then_some(&upcoming.link)
+    }
+
+    /// Whether a video at `position` seconds is playing its outro, as opposed
+    /// to being left over from a skipped song.
+    fn is_outro(&self, position: f64) -> bool {
+        self.outro_from
+            .is_some_and(|from| position >= from - OUTRO_TOLERANCE)
+    }
+
+    /// Records that [`run`] has preloaded the queued video into mpv.
+    fn mark_preloaded(&mut self) {
+        self.outro_from = None;
+
+        if let Some(upcoming) = &mut self.upcoming {
+            upcoming.prepared = true;
+        }
     }
 
     /// Seconds of MPD playback until the staged video should start.
@@ -420,9 +463,11 @@ impl PlaybackController {
 
             let start_offset_ms = link.start_offset_ms;
 
+            self.outro_from = None;
             self.active = Some(ActivePv {
                 target_song_id,
                 start_offset_ms,
+                song_end: None,
                 video_state: VideoState::Playing,
             });
 
@@ -436,6 +481,7 @@ impl PlaybackController {
                     path: link.path,
                     target_song_id,
                     start_offset_ms,
+                    video_cutoff_ms: link.video_cutoff_ms,
                 }
             });
         }
@@ -446,6 +492,7 @@ impl PlaybackController {
                     target_song_id,
                     start_offset_ms,
                     video_state,
+                    ..
                 }),
                 Some(PlaybackState::Paused),
             ) if *video_state == VideoState::Playing => {
@@ -535,8 +582,9 @@ fn intended_video_position(
 /// 1. **Look:** fetches MPD's [`Status`].
 /// 2. **Join:** if a new current song has an unstaged video, prepares
 ///    [`PlaybackAction::JoinCurrent`].
-/// 3. **Stage:** if the next song changed and has a video, preloads it into
-///    mpv (when free) or queues it.
+/// 3. **Stage:** if the next song changed and has a video, queues it, then
+///    preloads it into mpv once no active video or outro is showing.
+///    If the song of the video on screen was skipped, stops that video first.
 /// 4. **Show:** prints the status line, if it changed.
 /// 5. **Act:** carries out the join, or else [`PlaybackController::next_action`].
 ///    Each action re-reads MPD just before seeking, for accuracy.
@@ -597,18 +645,8 @@ pub fn run() -> Result<()> {
                 let stickers = client.get_stickers(&song.file)?;
 
                 if let Some(link) = PvLink::from_stickers(&song.file, &stickers) {
-                    // One mpv window: preload only if no video is showing; otherwise it's
-                    // loaded at start time (Switch).
-                    let prepared = controller.can_preload();
-
-                    if prepared {
-                        println!("Preloading PV: {}", link.path.display());
-                        mpv.load_paused(&link.path)?;
-                    } else {
-                        println!("Queuing PV behind active video: {}", link.path.display());
-                    }
-
-                    controller.stage(id, link, prepared);
+                    println!("Queuing PV: {}", link.path.display());
+                    controller.stage(id, link);
                 } else {
                     println!("No playable PV link");
                 }
@@ -616,6 +654,28 @@ pub fn run() -> Result<()> {
 
             NextSongUpdate::NoNextSong => {
                 println!("No next song reported");
+            }
+        }
+
+        // The song of the video on screen was skipped rather than played through.
+        if controller.outro_from.is_some()
+            && !mpv.has_ended()?
+            && !controller.is_outro(mpv.time_position()?)
+        {
+            mpv.clear()?;
+            controller.outro_from = None;
+            println!("Stopped PV of skipped song");
+        }
+
+        // One mpv window: preload the queued video only once nothing is showing in
+        // it. If that doesn't happen in time, it's loaded at start time (Switch).
+        if let Some(link) = controller.video_to_preload() {
+            let outro_is_playing = controller.outro_from.is_some() && !mpv.has_ended()?;
+
+            if !outro_is_playing {
+                println!("Preloading PV: {}", link.path.display());
+                mpv.load_paused(&link.path, link.video_cutoff_ms)?;
+                controller.mark_preloaded();
             }
         }
 
@@ -631,9 +691,10 @@ pub fn run() -> Result<()> {
                     path,
                     target_song_id,
                     start_offset_ms,
+                    video_cutoff_ms,
                     should_play,
                 } => {
-                    mpv.load_paused(&path)?;
+                    mpv.load_paused(&path, video_cutoff_ms)?;
 
                     // Re-read MPD: loading took time, so the snapshot from step 1 is stale.
                     let refreshed_status = client.get_status()?;
@@ -698,8 +759,9 @@ pub fn run() -> Result<()> {
                     path,
                     target_song_id,
                     start_offset_ms,
+                    video_cutoff_ms,
                 } => {
-                    mpv.load_paused(&path)?;
+                    mpv.load_paused(&path, video_cutoff_ms)?;
 
                     // Re-read MPD after the load, which is the slow part of a switch.
                     let refreshed_status = client.get_status()?;
@@ -841,6 +903,7 @@ mod tests {
         controller.active = Some(ActivePv {
             target_song_id: 42,
             start_offset_ms: 3_000,
+            song_end: None,
             video_state: VideoState::Playing,
         });
 
@@ -873,6 +936,7 @@ mod tests {
         controller.active = Some(ActivePv {
             target_song_id: 42,
             start_offset_ms: 3_000,
+            song_end: None,
             video_state: VideoState::Playing,
         });
 
@@ -889,6 +953,82 @@ mod tests {
         assert!(controller.active.is_none());
     }
 
+    /// When its song ends, a video still on screen is an outro; after a skip
+    /// it isn't. Either way the next video is ready to be preloaded.
+    #[test]
+    fn tells_an_outro_from_a_skipped_song() {
+        let mut controller = PlaybackController::new();
+        controller.active = Some(ActivePv {
+            target_song_id: 42,
+            start_offset_ms: 3_000,
+            song_end: None,
+            video_state: VideoState::Playing,
+        });
+
+        controller.observe_next_song(&Status {
+            song_id: Some(42),
+            next_song_id: Some(43),
+            duration: Some(Duration::from_secs(240)),
+            ..Status::default()
+        });
+        assert!(!controller.is_outro(243.0));
+
+        let update = controller.observe_next_song(&Status {
+            song_id: Some(43),
+            next_song_id: Some(44),
+            duration: Some(Duration::from_secs(100)),
+            ..Status::default()
+        });
+        assert_eq!(update, NextSongUpdate::Load(44));
+
+        assert!(controller.is_outro(243.1));
+        assert!(controller.is_outro(242.6));
+        assert!(!controller.is_outro(120.0));
+
+        let link = PvLink {
+            path: PathBuf::from("/test/next.mp4"),
+            start_offset_ms: 0,
+            video_cutoff_ms: None,
+        };
+        controller.stage(44, link);
+        assert!(controller.video_to_preload().is_some());
+
+        controller.mark_preloaded();
+        assert!(controller.video_to_preload().is_none());
+        assert!(!controller.is_outro(243.1));
+    }
+
+    /// Skipping to the next song joins its video, though it was staged. A video
+    /// skipped during its pre-roll is never an outro.
+    #[test]
+    fn skipping_joins_a_staged_video_and_drops_the_old_one() {
+        let mut controller = PlaybackController::new();
+        controller.previous_song_id = Some(42);
+        controller.stage(
+            43,
+            PvLink {
+                path: PathBuf::from("/test/next.mp4"),
+                start_offset_ms: 0,
+                video_cutoff_ms: None,
+            },
+        );
+        let skipped_to = |id| Status {
+            song_id: Some(id),
+            ..Status::default()
+        };
+        assert_eq!(controller.current_song_to_join(&skipped_to(43)), Some(43));
+
+        controller.active = Some(ActivePv {
+            target_song_id: 44,
+            start_offset_ms: 3_000,
+            song_end: None,
+            video_state: VideoState::Playing,
+        });
+        controller.observe_next_song(&skipped_to(50));
+        assert!(controller.outro_from.is_some());
+        assert!(!controller.is_outro(1e9));
+    }
+
     /// A preloaded video starts on time, then pauses (with a seek) and resumes with MPD.
     #[test]
     fn handles_start_pause_resume_flow() {
@@ -901,8 +1041,8 @@ mod tests {
                 start_offset_ms: 3_000,
                 video_cutoff_ms: None,
             },
-            true,
         );
+        controller.mark_preloaded();
 
         let ready_to_start = Status {
             duration: Some(Duration::from_secs(240)),
@@ -952,6 +1092,7 @@ mod tests {
         controller.active = Some(ActivePv {
             target_song_id: 42,
             start_offset_ms: 3_000,
+            song_end: None,
             video_state: VideoState::Playing,
         });
 
@@ -962,12 +1103,12 @@ mod tests {
             PvLink {
                 path: upcoming_path.clone(),
                 start_offset_ms: 3_000,
-                video_cutoff_ms: None,
+                video_cutoff_ms: Some(200_000),
             },
-            false,
         );
 
         assert!(controller.active.is_some());
+        assert!(controller.video_to_preload().is_none());
         assert!(controller.upcoming.is_some());
 
         let ready_to_switch = Status {
@@ -985,6 +1126,7 @@ mod tests {
                 path: upcoming_path,
                 target_song_id: 99,
                 start_offset_ms: 3_000,
+                video_cutoff_ms: Some(200_000),
             }),
         );
 

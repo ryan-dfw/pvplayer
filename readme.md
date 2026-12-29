@@ -22,7 +22,7 @@ Play albums in any MPD client, as usual. When a song with a linked music video c
 
 ## How to use it
 
-**Requirements:** macOS (tested) or Linux (builds), Rust 1.85+, MPD, mpv, and FFmpeg tools (`ffmpeg` for timing proposals and `ffprobe` for manual timecode input).
+**Requirements:** macOS (tested) or Linux (builds), Rust 1.85+, MPD, mpv, and FFmpeg tools (`ffmpeg` and `ffprobe`, for timing proposals and timecode input).
 
 **1. Install the tools and enable MPD stickers.**
 
@@ -57,9 +57,9 @@ cargo build --release
 cargo run --release --bin annotate
 ```
 
-Pick an artist, an album, then a song. Orange songs have a matching video that isn't linked yet. Press Enter to accept the proposed offset, or decline to enter the video position where the song starts in milliseconds (`4210`) or timecode (`00:04:06`, read as `mm:ss:ff`). If audio matching is unavailable or inconclusive, the manual prompt opens directly. Confirm the sticker values to save. Press Esc to quit.
+Pick an artist, an album, then a song. Orange songs have a matching video that isn't linked yet. To link the whole artist, pick **Accept all** at the top of the album list: every clear audio match is saved, and anything unclear is asked about at the end. **Find exits** checks songs that are already linked for loud audio after the song, such as a commercial, and saves where the video should stop. New links get this check as they are saved. For a single song, press Enter to accept the proposed offset, or decline to enter the video position where the song starts in milliseconds (`4210`) or timecode (`00:04:06`, read as `mm:ss:ff`). If audio matching is unavailable or inconclusive, the manual prompt opens directly. Confirm the sticker values to save. Press Esc to quit.
 
-Each timing proposal shows a compact 20 ms comparison of the reference and PV waveforms. Press **Enter** to accept, **N** for manual entry, or **V** for full-screen inspection. Selecting an already-linked song also offers the viewer, with **T** to switch between saved and proposed offsets when they differ. Use **+ / -** to zoom from 20 ms down to one 48 kHz sample interval, **← / →** to pan, **↑ / ↓** to jump one second, and **Q** to return. The viewer covers the first minute of shared audio. To inspect two files directly:
+A proposal is the audio match moved to a whole video frame: up at 23.976 and 24 fps, down at 29.97, 30, 59.94 and 60 fps. Other rates are proposed unsnapped. Each one shows a compact 20 ms comparison of the reference and PV waveforms at the audio match. Press **Enter** to accept, **N** for manual entry, or **V** for full-screen inspection. Selecting an already-linked song also offers the viewer, with **T** to switch between saved and proposed offsets when they differ. Use **+ / -** to zoom from 20 ms down to one 48 kHz sample interval, **← / →** to pan, **↑ / ↓** to jump one second, and **Q** to return. The viewer covers the first minute of shared audio. To inspect two files directly:
 
 ```sh
 cargo run --release --bin annotate -- --waveform "song.mp3" "video.mp4"

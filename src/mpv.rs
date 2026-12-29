@@ -37,8 +37,9 @@ pub struct Mpv {
 impl Mpv {
     /// Spawns mpv and connects to its IPC socket.
     ///
-    /// mpv starts with no file, paused and muted (`--no-audio`), with its
-    /// keyboard shortcuts and on-screen controls disabled so the window
+    /// mpv starts with no file, paused and muted (`--no-audio`). A video that
+    /// ends stays loaded, holding its last frame (`--keep-open`), so it can
+    /// still be paused, sought and resumed. mpv's keyboard shortcuts and on-screen controls disabled so the window
     /// can't be paused or seeked by accident. Only warnings are printed.
     ///
     /// Waits up to about 1 s for the socket to appear. Replies are then
@@ -63,6 +64,7 @@ impl Mpv {
             .arg("--no-audio")
             .arg("--idle=yes")
             .arg("--pause")
+            .arg("--keep-open=yes")
             .arg(format!("--input-ipc-server={SOCKET_PATH}"))
             .arg("--msg-level=all=warn")
             .arg("--no-input-default-bindings")
@@ -104,6 +106,9 @@ impl Mpv {
     /// Loads `path`, replacing any current video, and leaves it paused at
     /// the start. Returns once mpv reports the file loaded.
     ///
+    /// With `stop_at_ms`, mpv stops at that position and holds the frame
+    /// before it, even if resumed or sought past it, until the next load.
+    ///
     /// # Errors
     ///
     /// Returns an error if:
@@ -111,14 +116,26 @@ impl Mpv {
     /// - mpv rejects the pause or load command
     /// - mpv never reports the file loaded (e.g. the file is missing). The
     ///   read times out after 5 s.
-    pub fn load_paused(&mut self, path: &Path) -> Result<()> {
+    pub fn load_paused(&mut self, path: &Path, stop_at_ms: Option<u64>) -> Result<()> {
         let path = path.to_str().context("PV path is not valid UTF-8")?;
 
         self.send(json!(["set_property", "pause", true]))
             .context("Couldn't pause mpv before loading")?;
 
-        self.send(json!(["loadfile", path, "replace"]))
-            .context("Couldn't ask mpv to load {path}")?;
+        // Named arguments, because the position of `options` differs between
+        // mpv versions. These options apply to this file only.
+        let options = match stop_at_ms {
+            Some(ms) => json!({ "end": format!("{}.{:03}", ms / 1000, ms % 1000) }),
+            None => json!({}),
+        };
+
+        self.send(json!({
+            "name": "loadfile",
+            "url": path,
+            "flags": "replace",
+            "options": options,
+        }))
+        .context("Couldn't ask mpv to load {path}")?;
 
         self.wait_until_file_loaded()
             .with_context(|| format!("mpv couldn't finish loading {path}"))?;
@@ -240,6 +257,16 @@ impl Mpv {
         }
     }
 
+    /// Unloads the video, leaving the window open and black.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::request`].
+    pub fn clear(&mut self) -> Result<()> {
+        self.send(json!(["set_property", "force-window", true]))?;
+        self.send(json!(["stop"]))
+    }
+
     /// Unpauses the video.
     ///
     /// # Errors
@@ -281,6 +308,21 @@ impl Mpv {
             .get("data")
             .and_then(Value::as_f64)
             .context("mpv response is missing a numeric time-pos")
+    }
+
+    /// Whether the video has ended, or stopped at its `pv_out_ms`, and is
+    /// holding its last frame.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::request`], or if no file is loaded.
+    pub fn has_ended(&mut self) -> Result<bool> {
+        let response = self.request(json!(["get_property", "eof-reached"]))?;
+
+        response
+            .get("data")
+            .and_then(Value::as_bool)
+            .context("mpv response is missing eof-reached")
     }
 
     /// mpv's audio position in seconds (`audio-pts`), if it has one.

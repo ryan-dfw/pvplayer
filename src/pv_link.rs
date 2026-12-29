@@ -16,7 +16,8 @@ pub struct PvLink {
     /// lines up with the start of the song's audio file. See
     /// [Timing model](crate#timing-model).
     pub start_offset_ms: i64,
-    /// Not currently used; always `None`.
+    /// The `pv_out_ms` sticker: the video position, in milliseconds, where
+    /// the video stops and holds its frame. `None` plays to the end.
     pub video_cutoff_ms: Option<u64>,
 }
 
@@ -33,10 +34,13 @@ impl PvLink {
     /// - the video's path can't be worked out from `song_uri`
     ///   (see [`paths`])
     ///
+    /// A `pv_out_ms` that isn't a whole, non-negative number is ignored.
+    ///
     /// Does not check that the video file exists.
     pub fn from_stickers(song_uri: &str, stickers: &[String]) -> Option<Self> {
         let mut filename = None;
         let mut start_offset_ms = None;
+        let mut video_cutoff_ms = None;
 
         for line in stickers {
             let Some(sticker) = line.strip_prefix("sticker: ") else {
@@ -51,6 +55,9 @@ impl PvLink {
                 "pv" => filename = Some(value),
                 "pv_in_ms" => {
                     start_offset_ms = value.parse::<i64>().ok();
+                }
+                "pv_out_ms" => {
+                    video_cutoff_ms = value.parse::<u64>().ok();
                 }
                 _ => {}
             }
@@ -68,7 +75,7 @@ impl PvLink {
         Some(Self {
             path,
             start_offset_ms,
-            video_cutoff_ms: None,
+            video_cutoff_ms,
         })
     }
 }

@@ -17,6 +17,27 @@
 //! timecode (`[hh:]mm:ss:ff`, read at the video's frame rate via `ffprobe`).
 //! Confirm the sticker values to save the link.
 //!
+//! To link a whole artist at once, pick **Accept all** at the top of the
+//! album list. Every orange song with a clear audio match is saved without
+//! asking. The rest are collected and asked about at the end: no clear
+//! match, a failed estimate, an unsupported frame rate, a negative offset
+//! (see [Limitations](../pvplay/index.html#limitations)), or several videos.
+//! Songs that are already linked are left alone.
+//!
+//! **Find exits** does the same for the exits of songs already linked.
+//! Accept all and single songs look for an exit as they link.
+//!
+//! # Offset estimate
+//!
+//! [`sync::propose`] finds where the two soundtracks line up, then
+//! [`snap_to_frame`] moves that to a whole video frame.
+//!
+//! # Exits
+//!
+//! [`exit::find`] looks for loud audio after the song that isn't the song,
+//! e.g. a commercial, and saves where to stop as `pv_out_ms`. Quiet scenes,
+//! sound effects, silent logos and black play on.
+//!
 //! # Colors
 //!
 //! | Color  | Song list                                   | Album list                   |
@@ -41,6 +62,8 @@
 //! - A song that is already linked can't be relinked here; change its
 //!   stickers with an MPD client instead.
 
+#[path = "annotate/exit.rs"]
+mod exit;
 #[path = "annotate/sync.rs"]
 mod sync;
 #[path = "annotate/waveform.rs"]
@@ -98,6 +121,36 @@ struct SongChoice {
     pv_match: PvMatch,
 }
 
+/// What was picked in the album picker.
+enum AlbumChoice {
+    /// One album's folder.
+    Album(PathBuf),
+    /// Accept all: every song by the artist, in album order.
+    All(Vec<SongChoice>),
+    /// Find exits: every song by the artist, in album order.
+    Exits(Vec<SongChoice>),
+}
+
+/// Something [`accept_all`] or [`find_exits`] couldn't settle by itself.
+enum Question<'a> {
+    /// Which video, or what offset. Holds the matching videos.
+    Link(&'a SongChoice, Vec<PathBuf>),
+    /// Whether a linked video needs an exit.
+    Exit(&'a SongChoice, &'a Path),
+}
+
+/// A song's estimated offset, in milliseconds. See [`estimate_offset`].
+#[derive(Debug, PartialEq)]
+enum Estimate {
+    /// `matched` is where the audio lines up; `offset` is that after
+    /// [`snap_to_frame`].
+    Snapped { matched: i64, offset: i64 },
+    /// The audio lines up, but [`snap_to_frame`] has no rule for this rate.
+    UnsupportedRate { matched: i64, frame_rate: f64 },
+    /// No clear audio match.
+    NoMatch,
+}
+
 /// An album's color in the album picker, from its songs' [`PvMatch`]es.
 #[derive(Debug)]
 enum AlbumPvStatus {
@@ -126,7 +179,10 @@ impl SongChoice {
         match &self.pv_match {
             PvMatch::Associated(link) => {
                 let padding = " ".repeat(label_width.saturating_sub(measure_text_width(&label)));
-                let offset = format_start_offset(link.start_offset_ms);
+                let mut offset = format_start_offset(link.start_offset_ms);
+                if let Some(exit) = link.video_cutoff_ms {
+                    offset.push_str(&format!("  out: {exit}ms"));
+                }
 
                 Style::new()
                     .for_stderr()
@@ -218,6 +274,61 @@ fn probe_frame_rate(video_path: &Path) -> anyhow::Result<f64> {
     }
 
     Ok(numerator / denominator)
+}
+
+/// Moves an audio match to a whole video frame: the next one at 23.976 and
+/// 24 fps, the previous one at 29.97, 30, 59.94 and 60 fps. `None` at any
+/// other rate.
+///
+/// The directions are empirical. At 23.976 and 29.97 they reproduce offsets
+/// set by eye in an NLE (see the `snapping_reproduces_offsets_set_by_eye`
+/// test); why they differ is not known. The other rates have no such data
+/// and follow the nearer of the two.
+fn snap_to_frame(matched_ms: i64, frame_rate: f64) -> Option<i64> {
+    const NEXT: [f64; 2] = [24_000.0 / 1001.0, 24.0];
+    const PREVIOUS: [f64; 4] = [30_000.0 / 1001.0, 30.0, 60_000.0 / 1001.0, 60.0];
+    // The probed average can be slightly off; use the exact rate it means.
+    let exact = |rates: &[f64]| {
+        rates
+            .iter()
+            .copied()
+            .find(|rate| (frame_rate - rate).abs() < 0.01)
+    };
+
+    // Offsets are whole milliseconds, so one already on a frame can sit up
+    // to half a millisecond to either side of it. Slightly over half, so
+    // floating-point error can't tip an exact tie.
+    const ROUNDING_MS: f64 = 0.51;
+    let ms = matched_ms as f64;
+
+    let (frame, rate) = if let Some(rate) = exact(&NEXT) {
+        (((ms - ROUNDING_MS) * rate / 1000.0).ceil(), rate)
+    } else {
+        let rate = exact(&PREVIOUS)?;
+        (((ms + ROUNDING_MS) * rate / 1000.0).floor(), rate)
+    };
+
+    Some((frame * 1000.0 / rate).round() as i64)
+}
+
+/// Estimates a song's `pv_in_ms` from the audio and the video's frame rate.
+///
+/// # Errors
+///
+/// Returns an error if `ffmpeg` or `ffprobe` can't be run or can't read a file.
+fn estimate_offset(song_path: &Path, video_path: &Path) -> anyhow::Result<Estimate> {
+    let Some(matched) = sync::propose(song_path, video_path)? else {
+        return Ok(Estimate::NoMatch);
+    };
+    let frame_rate = probe_frame_rate(video_path)?;
+
+    Ok(match snap_to_frame(matched, frame_rate) {
+        Some(offset) => Estimate::Snapped { matched, offset },
+        None => Estimate::UnsupportedRate {
+            matched,
+            frame_rate,
+        },
+    })
 }
 
 /// Converts `ss:ff`, `mm:ss:ff` or `hh:mm:ss:ff` timecode (optionally
@@ -415,11 +526,15 @@ fn main() -> anyhow::Result<()> {
     let artist = choose_directory(root, "Artist")?;
     let pv_candidates = load_pv_candidates(&artist)?;
 
-    let album = choose_album(
+    let album = match choose_album(
         &artist,
         &mut MpdClient::connect(MPD_ADDRESS)?,
         &pv_candidates,
-    )?;
+    )? {
+        AlbumChoice::Album(album) => album,
+        AlbumChoice::All(songs) => return accept_all(&songs),
+        AlbumChoice::Exits(songs) => return find_exits(&songs),
+    };
 
     loop {
         // The user may spend longer than MPD's idle timeout in the viewer.
@@ -469,7 +584,9 @@ fn choose_directory(parent: &Path, prompt: &str) -> anyhow::Result<PathBuf> {
     Ok(directories[selection].clone())
 }
 
-/// Fuzzy-picks one of `artist`'s albums, colored by [`AlbumPvStatus`].
+/// Fuzzy-picks one of `artist`'s albums, colored by [`AlbumPvStatus`], or
+/// one of the whole-artist actions, listed first when they have any songs
+/// to act on.
 ///
 /// Albums are sorted by the album sort tag (`TSOA`/`TSA`) of their first
 /// readable `.mp3`, falling back to the folder name. Coloring loads every
@@ -483,7 +600,7 @@ fn choose_album(
     artist: &Path,
     mpd_client: &mut MpdClient,
     pv_candidates: &PvCandidates,
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<AlbumChoice> {
     let mut pv_directory_name = artist.file_name().unwrap_or_default().to_os_string();
     pv_directory_name.push(" [pv]");
 
@@ -543,7 +660,9 @@ fn choose_album(
             .to_lowercase()
     });
 
-    let names: Vec<String> = albums
+    let mut all_songs = Vec::new();
+
+    let mut names: Vec<String> = albums
         .iter()
         .map(|album| -> anyhow::Result<String> {
             let name = album
@@ -568,9 +687,31 @@ fn choose_album(
                 AlbumPvStatus::Unavailable => name,
             };
 
+            all_songs.extend(songs);
+
             Ok(display_name)
         })
         .collect::<anyhow::Result<_>>()?;
+
+    let ready = all_songs
+        .iter()
+        .filter(|song| matches!(&song.pv_match, PvMatch::Ready(_)))
+        .count();
+
+    let without_exit = all_songs.iter().filter(|song| needs_exit(song)).count();
+
+    let mut actions: Vec<fn(Vec<SongChoice>) -> AlbumChoice> = Vec::new();
+    if ready > 0 {
+        names.insert(actions.len(), format!("Accept all ({ready} unlinked)"));
+        actions.push(AlbumChoice::All);
+    }
+    if without_exit > 0 {
+        names.insert(
+            actions.len(),
+            format!("Find exits ({without_exit} linked without one)"),
+        );
+        actions.push(AlbumChoice::Exits);
+    }
 
     let selection = FuzzySelect::new()
         .with_prompt("Album")
@@ -578,7 +719,10 @@ fn choose_album(
         .highlight_matches(false)
         .interact()?;
 
-    Ok(albums[selection].clone())
+    Ok(match actions.get(selection) {
+        Some(action) => action(all_songs),
+        None => AlbumChoice::Album(albums[selection - actions.len()].clone()),
+    })
 }
 
 /// An album's color: orange beats blue beats plain.
@@ -717,6 +861,9 @@ fn annotate_song(song: &SongChoice) -> anyhow::Result<()> {
                 link.path.display(),
                 link.start_offset_ms
             );
+            if let Some(exit) = link.video_cutoff_ms {
+                println!("Exits at {exit} ms");
+            }
             if Confirm::new()
                 .with_prompt("Inspect waveforms?")
                 .default(false)
@@ -758,30 +905,322 @@ fn annotate_song(song: &SongChoice) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Prompts for the song's offset, shows the stickers to be written, and
-/// writes `pv` and `pv_in_ms` after confirmation (default: no).
+/// Links every [`PvMatch::Ready`] song whose offset can be estimated, then
+/// asks about the ones that couldn't be, plus any [`PvMatch::Ambiguous`].
+/// Exits are found and saved along the way.
 ///
 /// # Errors
 ///
-/// Returns an error if the video's file name isn't valid UTF-8, the offset
-/// can't be parsed, a prompt fails, or MPD can't be reached or rejects the
-/// writes.
-fn annotate_ready_song(song: &SongChoice, video_path: &Path) -> anyhow::Result<()> {
-    let pv_filename = video_path
+/// Returns an error if a prompt fails, or MPD can't be reached or rejects a
+/// write. Links saved before the error are kept.
+fn accept_all(songs: &[SongChoice]) -> anyhow::Result<()> {
+    let ready: Vec<(&SongChoice, &Path)> = songs
+        .iter()
+        .filter_map(|song| match &song.pv_match {
+            PvMatch::Ready(video_path) => Some((song, video_path.as_path())),
+            _ => None,
+        })
+        .collect();
+
+    let mut linked = 0;
+    let mut questions = Vec::new();
+
+    for (index, &(song, video_path)) in ready.iter().enumerate() {
+        let progress = format!("[{}/{}]", index + 1, ready.len());
+
+        let reason = match estimate_offset(&song.audio_path, video_path) {
+            Ok(Estimate::Snapped { offset, .. }) if offset < 0 => {
+                format!("{offset} ms: pvplay won't start a negative offset on its own")
+            }
+            Ok(Estimate::Snapped { offset, .. }) => {
+                let ending = exit::find(&song.audio_path, video_path, offset);
+                write_link(song, video_path, offset, cut_of(&ending))?;
+                linked += 1;
+                println!(
+                    "{progress} {offset:>+7} ms  {}{}",
+                    song.uri,
+                    describe_ending(&ending)
+                );
+                if !is_settled(&ending) {
+                    questions.push(Question::Exit(song, video_path));
+                }
+                continue;
+            }
+            Ok(Estimate::UnsupportedRate { frame_rate, .. }) => {
+                format!("unsupported frame rate ({frame_rate:.3} fps)")
+            }
+            Ok(Estimate::NoMatch) => "no clear audio match".to_owned(),
+            Err(error) => format!("{error:#}"),
+        };
+
+        println!("{progress}   ask later  {} ({reason})", song.uri);
+        questions.push(Question::Link(song, vec![video_path.to_path_buf()]));
+    }
+
+    for song in songs {
+        if let PvMatch::Ambiguous(candidates) = &song.pv_match {
+            println!(
+                "ask later  {} ({} videos match)",
+                song.uri,
+                candidates.len()
+            );
+            questions.push(Question::Link(song, candidates.clone()));
+        }
+    }
+
+    let mut skipped = 0;
+
+    for (index, question) in questions.iter().enumerate() {
+        println!();
+        println!("Question {} of {}", index + 1, questions.len());
+
+        let (song, candidates) = match question {
+            Question::Link(song, candidates) => (song, candidates),
+            Question::Exit(song, video_path) => {
+                ask_and_write_exit(song, video_path)?;
+                continue;
+            }
+        };
+
+        let video_path = match candidates.as_slice() {
+            [only] => Some(only),
+            several => choose_video(song, several)?,
+        };
+
+        let saved = match video_path {
+            Some(video_path) => annotate_ready_song(song, video_path)?,
+            None => false,
+        };
+
+        if saved {
+            linked += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+
+    println!();
+    println!("{linked} linked, {skipped} skipped");
+
+    Ok(())
+}
+
+/// Whether `song` is linked but has no exit. That includes songs already
+/// checked and found not to need one.
+fn needs_exit(song: &SongChoice) -> bool {
+    matches!(&song.pv_match, PvMatch::Associated(link) if link.video_cutoff_ms.is_none())
+}
+
+/// Finds and saves exits for every linked song without one, then asks about
+/// the ones that couldn't be worked out.
+///
+/// # Errors
+///
+/// Returns an error if a prompt fails, or MPD can't be reached or rejects a
+/// write. Exits saved before the error are kept.
+fn find_exits(songs: &[SongChoice]) -> anyhow::Result<()> {
+    let linked: Vec<(&SongChoice, &PvLink)> = songs
+        .iter()
+        .filter(|song| needs_exit(song))
+        .filter_map(|song| match &song.pv_match {
+            PvMatch::Associated(link) => Some((song, link)),
+            _ => None,
+        })
+        .collect();
+
+    let mut questions = Vec::new();
+
+    for (index, &(song, link)) in linked.iter().enumerate() {
+        let ending = exit::find(&song.audio_path, &link.path, link.start_offset_ms);
+        if let Some(exit) = cut_of(&ending) {
+            write_exit(song, exit)?;
+        }
+        if !is_settled(&ending) {
+            questions.push(Question::Exit(song, &link.path));
+        }
+        println!(
+            "[{}/{}] {}{}",
+            index + 1,
+            linked.len(),
+            song.uri,
+            describe_ending(&ending)
+        );
+    }
+
+    for (index, question) in questions.iter().enumerate() {
+        if let Question::Exit(song, video_path) = question {
+            println!();
+            println!("Question {} of {}", index + 1, questions.len());
+            ask_and_write_exit(song, video_path)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// The exit to save, if one was found.
+fn cut_of(ending: &anyhow::Result<exit::Ending>) -> Option<i64> {
+    match ending {
+        Ok(exit::Ending::Cut(ms)) => Some(*ms),
+        _ => None,
+    }
+}
+
+/// Whether the search gave an answer, so there is nothing to ask.
+fn is_settled(ending: &anyhow::Result<exit::Ending>) -> bool {
+    matches!(ending, Ok(exit::Ending::Cut(_) | exit::Ending::Clean))
+}
+
+/// The end of a progress line: the exit, or why it will be asked about.
+fn describe_ending(ending: &anyhow::Result<exit::Ending>) -> String {
+    match ending {
+        Ok(exit::Ending::Cut(ms)) => format!("  exit {ms} ms"),
+        Ok(exit::Ending::Clean) => String::new(),
+        Ok(exit::Ending::Unclear) => {
+            "  ask about exit later (song not recognized near its end)".to_owned()
+        }
+        Err(error) => format!("  ask about exit later ({error:#})"),
+    }
+}
+
+/// Asks for a song's exit and saves it, unless left blank.
+///
+/// # Errors
+///
+/// Returns an error if the prompt fails, or MPD can't be reached or rejects
+/// the write.
+fn ask_and_write_exit(song: &SongChoice, video_path: &Path) -> anyhow::Result<()> {
+    println!("Song: {}", song.audio_path.display());
+    println!("PV:   {}", video_path.display());
+
+    if let Some(exit) = ask_exit(video_path)? {
+        write_exit(song, exit)?;
+    }
+
+    Ok(())
+}
+
+/// Prompts for an exit. `None` if left blank.
+fn ask_exit(video_path: &Path) -> anyhow::Result<Option<i64>> {
+    loop {
+        match ask_position(
+            "Video exit: ms or [hh:]mm:ss:ff (blank for none)",
+            video_path,
+        )? {
+            Some(ms) if ms < 0 => println!("An exit can't be negative"),
+            answer => return Ok(answer),
+        }
+    }
+}
+
+/// Picks which of several matching videos belongs to `song`. `None` on Esc.
+///
+/// # Errors
+///
+/// Returns an error if the prompt fails.
+fn choose_video<'a>(
+    song: &SongChoice,
+    candidates: &'a [PathBuf],
+) -> anyhow::Result<Option<&'a PathBuf>> {
+    let names: Vec<_> = candidates
+        .iter()
+        .map(|path| path.file_name().unwrap_or_default().to_string_lossy())
+        .collect();
+
+    let selection = FuzzySelect::new()
+        .with_prompt(format!("PV for {} (Esc skips)", song.uri))
+        .items(&names)
+        .interact_opt()?;
+
+    Ok(selection.map(|index| &candidates[index]))
+}
+
+/// Writes the `pv` and `pv_in_ms` stickers for `song`, and `pv_out_ms` if it
+/// has an exit.
+///
+/// Uses its own connection: MPD may have dropped an earlier one (60 s idle
+/// timeout) during a prompt or an estimate.
+///
+/// # Errors
+///
+/// Returns an error if the video's file name isn't valid UTF-8, or MPD can't
+/// be reached or rejects the writes.
+fn write_link(
+    song: &SongChoice,
+    video_path: &Path,
+    offset_ms: i64,
+    exit_ms: Option<i64>,
+) -> anyhow::Result<()> {
+    let pv_filename = pv_filename(video_path)?;
+    let mut client =
+        MpdClient::connect(MPD_ADDRESS).context("Couldn't connect to MPD to write stickers")?;
+
+    client.set_sticker(&song.uri, "pv", pv_filename)?;
+    client.set_sticker(&song.uri, "pv_in_ms", &offset_ms.to_string())?;
+
+    match exit_ms {
+        Some(exit_ms) => write_exit(song, exit_ms),
+        None => Ok(()),
+    }
+}
+
+/// Writes the `pv_out_ms` sticker for `song`.
+///
+/// # Errors
+///
+/// Returns an error if MPD can't be reached or rejects the write.
+fn write_exit(song: &SongChoice, exit_ms: i64) -> anyhow::Result<()> {
+    MpdClient::connect(MPD_ADDRESS)
+        .context("Couldn't connect to MPD to write stickers")?
+        .set_sticker(&song.uri, "pv_out_ms", &exit_ms.to_string())
+}
+
+/// The video's file name, as stored in the `pv` sticker.
+fn pv_filename(video_path: &Path) -> anyhow::Result<&str> {
+    video_path
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| anyhow::anyhow!("PV filename is not valid UTF-8"))?;
+        .ok_or_else(|| anyhow::anyhow!("PV filename is not valid UTF-8"))
+}
+
+/// Prompts for the song's offset, looks for an exit (asking if unclear),
+/// shows the stickers to be written, and writes them after confirmation
+/// (default: no). Returns whether they were written.
+///
+/// # Errors
+///
+/// Returns an error if the video's file name isn't valid UTF-8, a prompt
+/// fails, or MPD can't be reached or rejects the writes.
+fn annotate_ready_song(song: &SongChoice, video_path: &Path) -> anyhow::Result<bool> {
+    let pv_filename = pv_filename(video_path)?;
 
     println!("Song: {}", song.audio_path.display());
     println!("PV:   {}", video_path.display());
 
     println!("Comparing song and video audio…");
-    let start_offset_ms = choose_start_offset(&song.audio_path, video_path)?;
+    let Some(start_offset_ms) = choose_start_offset(&song.audio_path, video_path)? else {
+        println!("No changes made.");
+        return Ok(false);
+    };
+
+    let ending = exit::find(&song.audio_path, video_path, start_offset_ms);
+    let exit_ms = if is_settled(&ending) {
+        cut_of(&ending)
+    } else {
+        match &ending {
+            Err(error) => println!("Could not look for an exit: {error:#}"),
+            _ => println!("The song wasn't recognized near its end."),
+        }
+        ask_exit(video_path)?
+    };
 
     println!();
     println!("MPD song: {}", song.uri);
     println!("pv:       {pv_filename}");
     println!("pv_in_ms: {start_offset_ms}");
+    if let Some(exit_ms) = exit_ms {
+        println!("pv_out_ms: {exit_ms}");
+    }
 
     let confirmed = Confirm::new()
         .with_prompt("Write these stickers?")
@@ -790,31 +1229,46 @@ fn annotate_ready_song(song: &SongChoice, video_path: &Path) -> anyhow::Result<(
 
     if !confirmed {
         println!("No changes made.");
-        return Ok(());
+        return Ok(false);
     }
 
-    // Fresh connection: MPD may have dropped the old one (60 s idle
-    // timeout) while the prompts were open.
-    let mut client =
-        MpdClient::connect(MPD_ADDRESS).context("Couldn't connect to MPD to write stickers")?;
-
-    client.set_sticker(&song.uri, "pv", pv_filename)?;
-    client.set_sticker(&song.uri, "pv_in_ms", &start_offset_ms.to_string())?;
+    write_link(song, video_path, start_offset_ms, exit_ms)?;
 
     println!("PV association saved.");
 
-    Ok(())
+    Ok(true)
 }
 
-fn choose_start_offset(song_path: &Path, video_path: &Path) -> anyhow::Result<i64> {
-    match sync::propose(song_path, video_path) {
-        Ok(Some(ms)) => {
+/// Offers the estimated offset, falling back to manual entry. `None` if the
+/// manual prompt is left blank.
+///
+/// The waveforms are shown at the audio match, where they line up, not at
+/// the snapped offset.
+fn choose_start_offset(song_path: &Path, video_path: &Path) -> anyhow::Result<Option<i64>> {
+    let estimate = estimate_offset(song_path, video_path);
+    let proposal = match &estimate {
+        Ok(Estimate::Snapped { matched, offset }) => {
+            Some((*matched, *offset, format!("audio match {matched:+} ms")))
+        }
+        Ok(Estimate::UnsupportedRate {
+            matched,
+            frame_rate,
+        }) => Some((
+            *matched,
+            *matched,
+            format!("not snapped: unsupported rate {frame_rate:.3} fps"),
+        )),
+        Ok(Estimate::NoMatch) | Err(_) => None,
+    };
+
+    match (proposal, estimate) {
+        (Some((matched, ms, detail)), _) => {
             let term = Term::stderr();
             anyhow::ensure!(
                 term.is_term(),
                 "Timing selection needs an interactive terminal"
             );
-            let preview = match waveform::Waveforms::load(song_path, video_path, ms) {
+            let preview = match waveform::Waveforms::load(song_path, video_path, matched) {
                 Ok(waves) => {
                     waves.preview(&term)?;
                     Some(waves)
@@ -830,11 +1284,11 @@ fn choose_start_offset(song_path: &Path, video_path: &Path) -> anyhow::Result<i6
                 ""
             };
             term.write_line(&format!(
-                "Use {ms:+} ms?  [Enter/Y] accept{inspect}  [N] manual"
+                "Use {ms:+} ms? ({detail})  [Enter/Y] accept{inspect}  [N] manual"
             ))?;
             loop {
                 match term.read_key()? {
-                    Key::Enter | Key::Char('y' | 'Y') => return Ok(ms),
+                    Key::Enter | Key::Char('y' | 'Y') => return Ok(Some(ms)),
                     Key::Char('n' | 'N') => break,
                     Key::Char('v' | 'V') => {
                         if let Some(waves) = &preview {
@@ -845,14 +1299,31 @@ fn choose_start_offset(song_path: &Path, video_path: &Path) -> anyhow::Result<i6
                 }
             }
         }
-        Ok(None) => println!("No clear audio match. Enter an offset manually."),
-        Err(error) => println!("Could not estimate timing: {error:#}"),
+        (None, Err(error)) => println!("Could not estimate timing: {error:#}"),
+        (None, Ok(_)) => println!("No clear audio match. Enter an offset manually."),
     }
 
-    let input: String = Input::new()
-        .with_prompt("Song start: ms or [hh:]mm:ss:ff")
-        .interact_text()?;
-    parse_start_offset(&input, video_path)
+    ask_position("Song start: ms or [hh:]mm:ss:ff (blank skips)", video_path)
+}
+
+/// Prompts for a position until it can be parsed (see
+/// [`parse_start_offset`]). `None` if left blank.
+fn ask_position(prompt: &str, video_path: &Path) -> anyhow::Result<Option<i64>> {
+    loop {
+        let input: String = Input::new()
+            .with_prompt(prompt)
+            .allow_empty(true)
+            .interact_text()?;
+
+        if input.trim().is_empty() {
+            return Ok(None);
+        }
+
+        match parse_start_offset(&input, video_path) {
+            Ok(ms) => return Ok(Some(ms)),
+            Err(error) => println!("{error:#}"),
+        }
+    }
 }
 
 fn inspect_waveforms(
@@ -869,4 +1340,60 @@ fn inspect_waveforms(
         .context("No clear match. Supply an offset in milliseconds to inspect.")?;
     let kind = if offset.is_some() { label } else { "match" };
     waveform::Waveforms::load(song, video, ms)?.inspect(term, kind, matched.filter(|&m| m != ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::snap_to_frame;
+
+    const FILM: f64 = 24_000.0 / 1001.0;
+    const NTSC: f64 = 30_000.0 / 1001.0;
+
+    /// Audio matches and the offsets set by eye in an NLE for the same songs.
+    #[test]
+    fn snapping_reproduces_offsets_set_by_eye() {
+        for (song, matched, frame_rate, by_eye) in [
+            ("Eve_r", 7236, FILM, 7257),
+            ("Across World", 14962, FILM, 14973),
+            // This file's average rate is not exactly 24000/1001.
+            ("King Kunta", 70, 1_420_750.0 / 59_257.0, 83),
+            ("Area", 6030, NTSC, 6006),
+            ("R.I.P.", 6, NTSC, 0),
+            ("Revelation", 15573, NTSC, 15549),
+        ] {
+            assert_eq!(snap_to_frame(matched, frame_rate), Some(by_eye), "{song}");
+        }
+    }
+
+    /// The one known miss: set by eye at 12040 ms, which is not on a frame.
+    #[test]
+    fn snapping_alpha_lands_28_ms_early() {
+        assert_eq!(snap_to_frame(12002, FILM), Some(12012));
+    }
+
+    #[test]
+    fn snapping_keeps_offsets_already_on_a_frame() {
+        for frame in -1000..1000 {
+            for frame_rate in [FILM, 24.0, NTSC, 30.0, 60_000.0 / 1001.0, 60.0] {
+                let ms = (f64::from(frame) * 1000.0 / frame_rate).round() as i64;
+                assert_eq!(snap_to_frame(ms, frame_rate), Some(ms));
+            }
+        }
+    }
+
+    /// 1010 ms falls between frames at every rate.
+    #[test]
+    fn snapping_goes_up_at_24_and_down_at_30_and_60() {
+        assert_eq!(snap_to_frame(1010, 24.0), Some(1042));
+        assert_eq!(snap_to_frame(1010, 30.0), Some(1000));
+        assert_eq!(snap_to_frame(1010, 60_000.0 / 1001.0), Some(1001));
+        assert_eq!(snap_to_frame(1010, 60.0), Some(1000));
+    }
+
+    #[test]
+    fn other_rates_are_not_snapped() {
+        for frame_rate in [25.0, 50.0] {
+            assert_eq!(snap_to_frame(1000, frame_rate), None);
+        }
+    }
 }
